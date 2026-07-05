@@ -59,7 +59,10 @@ class SiLUACL(jt.Function):
         super(SiLUACL, self).__init__()
 
     def execute(self, x):
-        x = x.float32()
+        # keep the input dtype (aclnnSilu supports fp16): force-casting to fp32
+        # here would break an fp16 network's dtype chain and insert casts.
+        if str(x.dtype) not in ("float16", "float32"):
+            x = x.float32()
         inputs = [x]
         self.input = x
         outputs = [jt.empty(x.shape, x.dtype)]

@@ -20,6 +20,11 @@ namespace jittor
     aclrtStream aclstream;
     void *workspaceAddr = nullptr;
     uint64_t nowWorkSpaceSize = 0;
+    // ACLGraph: during a capture window this is true and workspaceAddr points at a
+    // dedicated retained buffer. mallocWorkSpace must NOT realloc then -- an
+    // aclrtFree/aclrtMalloc inside stream capture is illegal and silently
+    // invalidates the whole graph (observed as wrong + ~1.5s replays at big batch).
+    bool acl_graph_freeze_workspace = false;
 
 #define CHECK_ACL(x) ASSERTop(x, ==, 0)
 
@@ -27,6 +32,14 @@ namespace jittor
     {
         uint64_t alloc_size = size + 32;
         alloc_size = ((alloc_size - 1) / 32 + 1) * 32;
+        if (acl_graph_freeze_workspace)
+        {
+            if (alloc_size > nowWorkSpaceSize)
+                LOGir << "ACLGraph capture: workspace request" << alloc_size
+                      << "exceeds frozen size" << nowWorkSpaceSize
+                      << "-- warmup did not provision enough; graph may be invalid";
+            return; // use the frozen dedicated workspaceAddr; never realloc mid-capture
+        }
         if (alloc_size > nowWorkSpaceSize)
         {
             aclrtFree(workspaceAddr);

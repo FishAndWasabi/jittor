@@ -17,6 +17,8 @@ namespace jittor
     EXTERN_LIB uint64_t acl_jittor_tid;
     EXTERN_LIB aclrtStream aclstream;
     EXTERN_LIB void *workspaceAddr;
+    EXTERN_LIB uint64_t nowWorkSpaceSize;
+    EXTERN_LIB bool acl_graph_freeze_workspace;
 
     void mallocWorkSpace(uint64_t size);
 

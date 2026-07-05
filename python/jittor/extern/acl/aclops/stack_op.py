@@ -70,6 +70,13 @@ class StackACL(jt.Function):
                 raise ValueError("All input tensors must have the same shape")
         self.input = input_tensors
         input_shape = list(input_tensors[0].shape)
+        # normalize dim into the OUTPUT rank range [0, r] (output has one more
+        # axis than each input). A negative dim must be resolved against the
+        # output rank r+1, otherwise both output_shape and the dim passed to
+        # aclnnStack are wrong and the op fails with param error 161002.
+        r = len(input_shape)
+        dim = dim if dim >= 0 else dim + r + 1
+        self.dim = dim
         output_shape = input_shape[:dim] + [len(input_tensors)
                                             ] + input_shape[dim:]
         attr_code = f"""

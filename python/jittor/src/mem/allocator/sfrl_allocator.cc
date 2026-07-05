@@ -11,6 +11,7 @@
 #include <mutex>
 #include "mem/allocator/sfrl_allocator.h"
 #include "misc/cuda_flags.h"
+#include "misc/acl_graph_hooks.h"
 
 namespace jittor {
 
@@ -315,6 +316,37 @@ bool SFRLAllocator::share_with(size_t size, size_t allocation) {
     ++block->share_times;
     return true;
 }
+
+// ---- ACLGraph capture integration (see misc/acl_graph_hooks.h) ----
+// Defined here so acl_graph_make_pool shares the translation unit that emits the
+// SFRLAllocator vtable (the fast ACL module cannot resolve that vtable).
+Allocator* acl_graph_active_pool = nullptr;
+bool acl_graph_capturing = false;
+
+Allocator* acl_graph_make_pool(bool is_temp) {
+    auto* base = (SFRLAllocator*) get_allocator(is_temp);
+    // dedicated pool over the same raw device allocator. free_ratio=1 guarantees
+    // retention with NO need to unregister: free_all_sfrl_allocators / try_free
+    // only reclaim when unused_memory > free_ratio*(unused+used), which for
+    // free_ratio=1 reduces to (0 > used_memory) -> never true. Staying registered
+    // keeps ~SFRLAllocator's sfrl_allocators.erase(iter) valid (no double-erase),
+    // so `delete pool` is safe.
+    auto* p = new SFRLAllocator(base->underlying, 1.0f, 0.0f);
+    return p;
+}
+
+void acl_graph_free_pool(Allocator* p) {
+    auto* s = (SFRLAllocator*) p;
+    s->gc();      // return unused cached blocks to the underlying device allocator
+    delete s;
+}
+
+// Setters called from the fast ACL module. The module cannot bind these core
+// DATA globals directly (only core functions resolve across the module boundary),
+// so it flips them through these functions; executor.cc reads the globals
+// directly (same core translation unit -> resolved at link time).
+void acl_graph_set_active_pool(Allocator* p) { acl_graph_active_pool = p; }
+void acl_graph_set_capturing(bool c) { acl_graph_capturing = c; }
 
 } // jittor
 

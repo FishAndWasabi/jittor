@@ -113,6 +113,28 @@ namespace jittor {
 string process_acl(const string& src, const string& name, const map<string,string>& kargs);
 // @pyjt(init_acl_ops)
 void init_acl_ops();
+// @pyjt(acl_graph_supported)
+bool acl_graph_supported();
+// @pyjt(acl_graph_selftest)
+int acl_graph_selftest();
+// @pyjt(acl_graph_selftest_pool)
+int acl_graph_selftest_pool();
+// @pyjt(acl_graph_begin_pool)
+int64 acl_graph_begin_pool(int is_temp);
+// @pyjt(acl_graph_set_input_var)
+void acl_graph_set_input_var(int64 id, int64 in_var_ptr);
+// @pyjt(acl_graph_capture_begin)
+void acl_graph_capture_begin(int64 id);
+// @pyjt(acl_graph_capture_end)
+int acl_graph_capture_end(int64 id, int64 out_var_ptr);
+// @pyjt(acl_graph_set_input)
+void acl_graph_set_input(int64 id, int64 src_var_ptr);
+// @pyjt(acl_graph_replay)
+void acl_graph_replay(int64 id);
+// @pyjt(acl_graph_out_sum)
+double acl_graph_out_sum(int64 id);
+// @pyjt(acl_graph_replay_async)
+void acl_graph_replay_async(int64 id);
 }''', compiler.cc_flags + " " + " ".join(cc_files) + cc_flags)
     jittor_utils.process_jittor_source("acl", mod.process)
 
@@ -626,6 +648,29 @@ def change_function():
     jt.nn.Conv = warp(jt.nn.Conv, Conv2D)
 
     jt.nn.Pool = warp(jt.nn.Pool, PoolACL)
+    # nn.MaxPool2d wraps pool.py's *original* Pool internally, so replacing
+    # jt.nn.Pool alone doesn't cover it -- it still lowers to a CPU reindex
+    # (dominant in SPPF). Route MaxPool2d to PoolACL too (signature compatible).
+    jt.nn.MaxPool2d = warp(jt.nn.MaxPool2d, PoolACL)
+    jt.nn.Pool2d = warp(jt.nn.Pool2d, PoolACL) if hasattr(jt.nn, "Pool2d") else jt.nn.Pool
+
+    # nearest 2D upsample: jittor's default lowers to a CPU `reindex`; route it
+    # to CANN's aclnnUpsampleNearest2d so it runs on the NPU. `upsample`/`resize`
+    # are the module-level names nn.Upsample.execute resolves against.
+    from .aclops.upsample_op import upsample_nearest2d_acl
+    _orig_resize = jt.nn.resize
+
+    def resize_acl(img, size, mode="nearest", align_corners=False, tf_mode=False):
+        if jt.flags.use_acl and mode == "nearest" and img.ndim == 4 \
+                and not tf_mode and not align_corners:
+            if isinstance(size, (list, tuple)):
+                oh, ow = int(size[0]), int(size[1])
+            else:
+                oh = ow = int(size)
+            return upsample_nearest2d_acl(img, oh, ow)
+        return _orig_resize(img, size, mode, align_corners, tf_mode)
+    jt.nn.resize = resize_acl
+    jt.nn.upsample = resize_acl
 
     jt.flip = warp(jt.flip, flip_acl)
     jt.Var.flip = lambda x, dim_vector=0: jt.flip(x, dim_vector)
@@ -729,8 +774,8 @@ def change_function():
     jt.nn.leaky_relu = warp(jt.nn.leaky_relu, leaky_relu)
     jt.nn.LeakyReLU = warp(jt.nn.LeakyReLU, LeakyReLU)
 
-    # jt.nn.silu = warp(jt.nn.silu, silu_acl)
-    # jt.nn.SiLU = warp(jt.nn.SiLU, SiLU)
+    jt.nn.silu = warp(jt.nn.silu, silu_acl)
+    jt.nn.SiLU = warp(jt.nn.SiLU, SiLU)
 
     jt.sigmoid = warp(jt.sigmoid, sigmoid_acl)
     jt.nn.Sigmoid = warp(jt.nn.Sigmoid, Sigmoid)

@@ -114,9 +114,15 @@ class ConcatACL(jt.Function):
 
         self.input = input_tensors
         self.dim = dim
+        # promote to a common dtype instead of failing on a mismatch (matches
+        # torch / jittor-CPU concat semantics); needed for fp16 inference where
+        # a stray fp32 constant can otherwise abort the whole forward.
+        tgt = input_tensors[0].dtype
+        if any(str(t.dtype) != str(tgt) for t in input_tensors):
+            input_tensors = [t if str(t.dtype) == str(tgt) else t.cast(tgt)
+                             for t in input_tensors]
+            self.input = input_tensors
         for i in range(len(input_tensors)):
-            if input_tensors[i].dtype != input_tensors[0].dtype:
-                raise ValueError("All input tensors must have the same dtype")
             if input_tensors[i].shape[:dim] != input_tensors[
                     0].shape[:dim] or input_tensors[i].shape[
                         dim + 1:] != input_tensors[0].shape[dim + 1:]:

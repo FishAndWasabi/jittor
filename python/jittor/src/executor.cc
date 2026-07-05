@@ -34,6 +34,7 @@
 #include "var_holder.h"
 #include "mem/swap.h"
 #include "mem/mem_info.h"
+#include "misc/acl_graph_hooks.h"
 
 namespace jittor {
 
@@ -201,8 +202,11 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync) {
     exec_called ++;
     if (weak_sync && !use_threading)
         top_weak_sync(vars);
-    auto allocator = get_allocator();
-    auto temp_allocator = get_allocator(true);
+    // ACLGraph capture: pin all allocations of this run into the retained static
+    // pool so device addresses are fixed and survive into replay. Inert (identical
+    // to upstream) when acl_graph_active_pool==nullptr.
+    auto allocator = acl_graph_active_pool ? acl_graph_active_pool : get_allocator();
+    auto temp_allocator = acl_graph_active_pool ? acl_graph_active_pool : get_allocator(true);
     this->allocator = allocator;
     this->temp_allocator = temp_allocator;
     // bfs find all ops need to run
@@ -696,7 +700,9 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync) {
     // clean fetcher free buffer
     fetcher_to_free.clear();
     #ifdef HAS_CUDA
-    if (device_sync && use_cuda) {
+    // ACLGraph capture: a device sync would break the in-progress stream capture,
+    // so defer it to CaptureEnd. Inert (identical to upstream) when not capturing.
+    if (device_sync && use_cuda && !acl_graph_capturing) {
         last_is_cuda = false;
         sync_times++;
         try {
