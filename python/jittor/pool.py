@@ -41,8 +41,12 @@ class Pool(Module):
 
     def execute(self, x):
         N,C,H,W = x.shape
-        if H <= self.kernel_size[0] or W <= self.kernel_size[1]:
-            raise RuntimeError(f"size of var should be larger than kernel_size")
+        # Match PyTorch: the PADDED input must cover the kernel. Rejecting
+        # H/W == kernel_size (or smaller-but-padded inputs) breaks valid
+        # cases like SPPF's k=5 pool on thin rect-inference feature maps.
+        if H + self.padding[0] * 2 < self.kernel_size[0] or W + self.padding[1] * 2 < self.kernel_size[1]:
+            raise RuntimeError(
+                f"pool input ({H}, {W}) with padding {tuple(self.padding)} is smaller than kernel_size {tuple(self.kernel_size)}")
         if self.ceil_mode == False:
             h = (H+self.padding[0]*2-self.kernel_size[0])//self.stride[0]+1
             w = (W+self.padding[1]*2-self.kernel_size[1])//self.stride[1]+1
@@ -225,8 +229,12 @@ class Pool3d(Module):
 
     def execute(self, x):
         N,C,D,H,W = x.shape
-        if D <= self.kernel_size[0] or H <= self.kernel_size[1] or W <= self.kernel_size[2]:
-            raise RuntimeError(f"size of var should be larger than kernel_size")
+        # Match PyTorch: the PADDED input must cover the kernel (see Pool.execute).
+        if (D + self.padding[0] * 2 < self.kernel_size[0]
+                or H + self.padding[1] * 2 < self.kernel_size[1]
+                or W + self.padding[2] * 2 < self.kernel_size[2]):
+            raise RuntimeError(
+                f"pool input ({D}, {H}, {W}) with padding {tuple(self.padding)} is smaller than kernel_size {tuple(self.kernel_size)}")
         if self.ceil_mode == False:
             d = (D+self.padding[0]*2-self.kernel_size[0])//self.stride[0]+1
             h = (H+self.padding[1]*2-self.kernel_size[1])//self.stride[1]+1
