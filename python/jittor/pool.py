@@ -65,10 +65,10 @@ class Pool(Module):
             forward_body = f'''
                 int k3 = i3*{self.stride[1]}-{self.padding[1]};
                 int k2 = i2*{self.stride[0]}-{self.padding[0]};
-                int k3_ = min(k3 + {self.kernel_size[1]}, in0_shape3);
-                int k2_ = min(k2 + {self.kernel_size[0]}, in0_shape2);
-                k3 = max(0, k3);
-                k2 = max(0, k2);
+                int k3_ = (k3 + {self.kernel_size[1]} < (int)in0_shape3) ? (k3 + {self.kernel_size[1]}) : (int)in0_shape3;
+                int k2_ = (k2 + {self.kernel_size[0]} < (int)in0_shape2) ? (k2 + {self.kernel_size[0]}) : (int)in0_shape2;
+                k3 = k3 > 0 ? k3 : 0;
+                k2 = k2 > 0 ? k2 : 0;
                 {count}
             '''
             if not self.return_indices:
@@ -94,10 +94,10 @@ class Pool(Module):
             backward_body = f'''
                 int k3 = i3*{self.stride[1]}-{self.padding[1]};
                 int k2 = i2*{self.stride[0]}-{self.padding[0]};
-                int k3_ = min(k3 + {self.kernel_size[1]}, in0_shape3);
-                int k2_ = min(k2 + {self.kernel_size[0]}, in0_shape2);
-                k3 = max(0, k3);
-                k2 = max(0, k2);
+                int k3_ = (k3 + {self.kernel_size[1]} < (int)in0_shape3) ? (k3 + {self.kernel_size[1]}) : (int)in0_shape3;
+                int k2_ = (k2 + {self.kernel_size[0]} < (int)in0_shape2) ? (k2 + {self.kernel_size[0]}) : (int)in0_shape2;
+                k3 = k3 > 0 ? k3 : 0;
+                k2 = k2 > 0 ? k2 : 0;
                 {count}
                 int bo=1;
                 for (int p = k2; p < k2_ && bo; ++p)
@@ -252,12 +252,12 @@ class Pool3d(Module):
                 int k4 = i4*{self.stride[2]}-{self.padding[2]};
                 int k3 = i3*{self.stride[1]}-{self.padding[1]};
                 int k2 = i2*{self.stride[0]}-{self.padding[0]};
-                int k4_ = min(k4 + {self.kernel_size[2]}, in0_shape4);
-                int k3_ = min(k3 + {self.kernel_size[1]}, in0_shape3);
-                int k2_ = min(k2 + {self.kernel_size[0]}, in0_shape2);
-                k4 = max(0, k4);
-                k3 = max(0, k3);
-                k2 = max(0, k2);
+                int k4_ = (k4 + {self.kernel_size[2]} < (int)in0_shape4) ? (k4 + {self.kernel_size[2]}) : (int)in0_shape4;
+                int k3_ = (k3 + {self.kernel_size[1]} < (int)in0_shape3) ? (k3 + {self.kernel_size[1]}) : (int)in0_shape3;
+                int k2_ = (k2 + {self.kernel_size[0]} < (int)in0_shape2) ? (k2 + {self.kernel_size[0]}) : (int)in0_shape2;
+                k4 = k4 > 0 ? k4 : 0;
+                k3 = k3 > 0 ? k3 : 0;
+                k2 = k2 > 0 ? k2 : 0;
                 {count}
             '''
             if not self.return_indices:
@@ -273,8 +273,8 @@ class Pool3d(Module):
                 auto out_value = @expand_op(init_{self.op}, @out_type);
                 int out_index = -1;
                 for (int p = k2; p < k2_; ++p)
-                    for (int q = k3; q < k3_; ++q) 
-                        for (int r = k4; q < k4_; ++r) 
+                    for (int q = k3; q < k3_; ++q)
+                        for (int r = k4; r < k4_; ++r)
                         if (out_value < @in0(i0, i1, p, q, r)) {{
                             out_value = @in0(i0, i1, p, q, r);
                             out_index = p * in0_shape3 * in0_shape4 + q * in0_shape4 + r;
@@ -286,12 +286,12 @@ class Pool3d(Module):
                 int k4 = i4*{self.stride[2]}-{self.padding[2]};
                 int k3 = i3*{self.stride[1]}-{self.padding[1]};
                 int k2 = i2*{self.stride[0]}-{self.padding[0]};
-                int k4_ = min(k4 + {self.kernel_size[2]}, in0_shape4);
-                int k3_ = min(k3 + {self.kernel_size[1]}, in0_shape3);
-                int k2_ = min(k2 + {self.kernel_size[0]}, in0_shape2);
-                k4 = max(0, k4);
-                k3 = max(0, k3);
-                k2 = max(0, k2);
+                int k4_ = (k4 + {self.kernel_size[2]} < (int)in0_shape4) ? (k4 + {self.kernel_size[2]}) : (int)in0_shape4;
+                int k3_ = (k3 + {self.kernel_size[1]} < (int)in0_shape3) ? (k3 + {self.kernel_size[1]}) : (int)in0_shape3;
+                int k2_ = (k2 + {self.kernel_size[0]} < (int)in0_shape2) ? (k2 + {self.kernel_size[0]}) : (int)in0_shape2;
+                k4 = k4 > 0 ? k4 : 0;
+                k3 = k3 > 0 ? k3 : 0;
+                k2 = k2 > 0 ? k2 : 0;
                 {count}
                 int bo=1;
                 for (int p = k2; p < k2_ && bo; ++p)

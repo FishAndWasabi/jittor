@@ -87,14 +87,8 @@ static auto make_backwardx = get_op_info("cudnn_conv_backward_x")
 
 VarPtr CudnnConvBackwardWOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     int xn, xc, xh, xw, wh, ww, wci, wco, yn, yc, yh, yw;
-
-    if (xformat == "nchw") {
-        x->shape.unpack(xn, xc, xh, xw);
-        dy->shape.unpack(yn, yc, yh, yw);
-    } else {
-        x->shape.unpack(xn, xh, xw, xc);
-        dy->shape.unpack(yn, yh, yw, yc);
-    }
+    get_shape(x, "abcd", xformat, xn, xc, xh, xw);
+    get_shape(dy, "abcd", yformat, yn, yc, yh, yw);
 
     if (v_index == 0) {
         return make_backwardx(dout, dy, xh, xw, strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
@@ -218,16 +212,28 @@ void CudnnConvBackwardWOp::jit_run() {
     STACK_ALLOC(cudnnConvolutionBwdFilterAlgoPerf_t,perf_results,num_algos);
     cudnnConvolutionBwdFilterAlgo_t algo;
     bool benchmark=true;
+    const bool has_fp16_io =
+        getDataType<Tx>() == CUDNN_DATA_HALF ||
+        getDataType<Ty>() == CUDNN_DATA_HALF ||
+        getDataType<Tw>() == CUDNN_DATA_HALF;
 
     JK& jk = get_jk();
     jk.clear();
     jk << dimX[0] << "," << dimX[1] << "," << dimX[2] << "," << dimX[3] << ",";
     jk << dimW[0] << "," << dimW[1] << "," << dimW[2] << "," << dimW[3] << ",";
-    jk << paddingh << paddingw << "," <<strideh <<stridew << "," << dilationh << dilationw << "," << groups << ".";
+    jk << paddingh << paddingw << "," <<strideh <<stridew << "," << dilationh << dilationw << "," << groups << ",";
+    // dtype is part of the key: fp16 and fp32 convs with the same geometry
+    // must not share a cached algorithm (the cache is one process-wide map).
+    jk << (int)getDataType<Tx>() << "," << (int)getDataType<Ty>() << "," << (int)getDataType<Tw>() << ".";
     auto iter = bwdw_algo_cache.find(jk.to_string());
-    
+
     if (iter!=bwdw_algo_cache.end()) algo = iter->second;
     else {
+        if (has_fp16_io) {
+            // fp16 backward-filter is unstable with auto algo search on some driver/cudnn combos.
+            // Force a conservative algorithm to avoid illegal memory access.
+            algo = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0;
+        } else {
         if (bwdw_algo_cache.size()>=max_cache_size) benchmark = false;
         if (benchmark) {
             size_t max_ws_size = 0;
@@ -240,7 +246,7 @@ void CudnnConvBackwardWOp::jit_run() {
             } 
             size_t allocation;
             void* ws = exe.temp_allocator->alloc(max_ws_size, allocation);
-            checkCudaErrors(cudnnFindConvolutionBackwardFilterAlgorithmEx(
+            cudnnStatus_t find_status = cudnnFindConvolutionBackwardFilterAlgorithmEx(
                 handle_,
                 cudnnIdesc, x->ptr<Tx>(),
                 cudnnOdesc, y->ptr<Ty>(),
@@ -250,8 +256,22 @@ void CudnnConvBackwardWOp::jit_run() {
                 &perf_count,
                 perf_results,
                 ws,
-                max_ws_size));
+                max_ws_size);
             exe.temp_allocator->free(ws, max_ws_size, allocation);
+            if (find_status != CUDNN_STATUS_SUCCESS) {
+                LOGw << "cudnnFindConvolutionBackwardFilterAlgorithmEx failed"
+                     << "(status" << (int)find_status << "), fallback to heuristic v7 query";
+                benchmark = false;
+                checkCudaErrors(cudnnGetConvolutionBackwardFilterAlgorithm_v7(
+                    handle_,
+                    cudnnIdesc,
+                    cudnnOdesc,
+                    cudnnConvDesc,
+                    cudnnFdesc,
+                    num_algos,
+                    &perf_count,
+                    perf_results));
+            }
         } else {
             checkCudaErrors(cudnnGetConvolutionBackwardFilterAlgorithm_v7(
                 handle_,
@@ -276,32 +296,97 @@ void CudnnConvBackwardWOp::jit_run() {
             if (bwdw_algo_cache.size()==max_cache_size)
                 LOGw << "backward w algorithm cache is full";
         }
+        }
     }
 
-    // TODO: warp work space
-    void *workSpace = 0;
-    size_t workSpaceSize;
-    checkCudaErrors (cudnnGetConvolutionBackwardFilterWorkspaceSize(
-        handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, 
-        cudnnFdesc, algo, &workSpaceSize));
-    size_t allocation;
-    if (workSpaceSize > 0) {
-        workSpace = exe.temp_allocator->alloc(workSpaceSize, allocation);
-    }
     float alpha=1, beta=0;
-    checkCudaErrors(cudnnConvolutionBackwardFilter(
-        handle_,
-        (void*)(&alpha),
-        cudnnIdesc,  x->ptr<Tx>(),
-        cudnnOdesc, y->ptr<Ty>(),
-        cudnnConvDesc,
-        algo,
-        workSpace, workSpaceSize,
-        (void*)(&beta),
-        cudnnFdesc,  w->ptr<Tw>())
-    );
-    if (workSpace)
-        exe.temp_allocator->free(workSpace, workSpaceSize, allocation);
+    if (has_fp16_io) {
+        // fp16 path: probe a few conservative algorithms and pick the first runnable one.
+        // This avoids shape-dependent NOT_SUPPORTED/illegal-address failures in some cudnn builds.
+        cudnnConvolutionBwdFilterAlgo_t trial_algos[] = {
+            algo,
+            CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1,
+            CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0,
+            CUDNN_CONVOLUTION_BWD_FILTER_ALGO_3,
+        };
+        int trial_count = sizeof(trial_algos) / sizeof(trial_algos[0]);
+        cudnnStatus_t last_ws_status = CUDNN_STATUS_NOT_SUPPORTED;
+        cudnnStatus_t last_bwd_status = CUDNN_STATUS_SUCCESS;
+        bool launched = false;
+        for (int i = 0; i < trial_count; i++) {
+            auto cand = trial_algos[i];
+            bool dup = false;
+            for (int j = 0; j < i; j++)
+                if (trial_algos[j] == cand) {
+                    dup = true;
+                    break;
+                }
+            if (dup) continue;
+
+            size_t ws_size = 0;
+            last_ws_status = cudnnGetConvolutionBackwardFilterWorkspaceSize(
+                handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, cand, &ws_size);
+            if (last_ws_status != CUDNN_STATUS_SUCCESS) continue;
+
+            void* ws_ptr = 0;
+            size_t ws_alloc = 0;
+            if (ws_size > 0) ws_ptr = exe.temp_allocator->alloc(ws_size, ws_alloc);
+
+            auto bwd_status = cudnnConvolutionBackwardFilter(
+                handle_,
+                (void*)(&alpha),
+                cudnnIdesc, x->ptr<Tx>(),
+                cudnnOdesc, y->ptr<Ty>(),
+                cudnnConvDesc,
+                cand,
+                ws_ptr, ws_size,
+                (void*)(&beta),
+                cudnnFdesc, w->ptr<Tw>());
+
+            if (ws_ptr) exe.temp_allocator->free(ws_ptr, ws_size, ws_alloc);
+
+            if (bwd_status == CUDNN_STATUS_SUCCESS) {
+                algo = cand;
+                if (bwdw_algo_cache.size() < max_cache_size)
+                    bwdw_algo_cache[jk.to_string()] = algo;
+                launched = true;
+                break;
+            }
+            last_bwd_status = bwd_status;
+        }
+        if (!launched) {
+            // Report the real failure: a launch error if any trial ran,
+            // otherwise the last workspace-size query error.
+            if (last_bwd_status != CUDNN_STATUS_SUCCESS)
+                checkCudaErrors(last_bwd_status);
+            checkCudaErrors(last_ws_status);
+            checkCudaErrors(CUDNN_STATUS_NOT_SUPPORTED);
+        }
+    } else {
+        // TODO: wrap workspace
+        void *workSpace = 0;
+        size_t workSpaceSize;
+        checkCudaErrors(cudnnGetConvolutionBackwardFilterWorkspaceSize(
+            handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, 
+            cudnnFdesc, algo, &workSpaceSize));
+        size_t allocation;
+        if (workSpaceSize > 0) {
+            workSpace = exe.temp_allocator->alloc(workSpaceSize, allocation);
+        }
+        checkCudaErrors(cudnnConvolutionBackwardFilter(
+            handle_,
+            (void*)(&alpha),
+            cudnnIdesc,  x->ptr<Tx>(),
+            cudnnOdesc, y->ptr<Ty>(),
+            cudnnConvDesc,
+            algo,
+            workSpace, workSpaceSize,
+            (void*)(&beta),
+            cudnnFdesc,  w->ptr<Tw>())
+        );
+        if (workSpace)
+            exe.temp_allocator->free(workSpace, workSpaceSize, allocation);
+    }
         
     checkCudaErrors(cudnnDestroyTensorDescriptor( cudnnIdesc ));
     checkCudaErrors(cudnnDestroyFilterDescriptor( cudnnFdesc ));

@@ -243,6 +243,17 @@ inline NanoString binary_dtype_infer(NanoString op, NanoString x, NanoString y, 
         (x.is_float() || y.is_float() || op.is_float());
     bool has_bf16 = x==ns_bfloat16 || y==ns_bfloat16;
     if (is_float) {
+        // Under AMP prefer16, keep mixed fp32/fp16(bf16) tensor-tensor binary
+        // ops in fp32 instead of downcasting the fp32 operand to fp16, which
+        // can produce unstable fused kernels in conv-style reductions.
+        // Scalar operands are excluded: a Python float literal arrives as an
+        // fp32 scalar and must not promote an fp16 tensor expression to fp32.
+        if ((amp_reg & amp_prefer16) && !xscalar && !yscalar) {
+            bool has_fp32 = (x == ns_float32 || y == ns_float32);
+            bool has_lowp = (x == ns_float16 || y == ns_float16 || x == ns_bfloat16 || y == ns_bfloat16);
+            if (has_fp32 && has_lowp)
+                return ns_float32;
+        }
         if (op.is_white() && !(amp_reg & amp_keep_white))
             return (dsize_ == 3) ? ns_float64 : ns_float32;
         return float_dtype(dsize_, xscalar||yscalar, has_bf16);

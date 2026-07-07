@@ -40,12 +40,26 @@ int VarRelayManager::add_relay_group(const vector<pair<Var*, Var*>>& group) {
                 LOGvvvv << "Var allready relayed" << p2.second;
                 return -1;
             }
+
+    // AMP may produce relay candidates with incompatible tensor metadata.
+    // These pairs are unsafe for relay substitution.
+    // Skip this relay group instead of aborting compilation.
+    for (const auto& p : group) {
+        if (p.first->size != p.second->size || p.first->num != p.second->num || p.first->dtype() != p.second->dtype()) {
+            LOGvvvv << "Skip var relay group due metadata mismatch:"
+                    << " src=" << p.first << " size=" << p.first->size << " num=" << p.first->num
+                    << " dtype=" << p.first->dtype()
+                    << " dst=" << p.second << " size=" << p.second->size << " num=" << p.second->num
+                    << " dtype=" << p.second->dtype();
+            return -1;
+        }
+    }
+
     relay_groups.emplace_back();
     auto& relay_group = relay_groups.back();
     relay_group.relayed_pairs.reserve(group.size());
     for (const auto& p : group) {
         relay_group.relayed_pairs.push_back({p.first, fop->get_node_id(p.second)});
-        ASSERTop(p.first->size,==,p.second->size);
     }
     
     // break the input link between relay and target

@@ -20,12 +20,15 @@
 #include "ops/op_register.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <mutex>
 #include <cstring>
 
 namespace jittor {
 
 using namespace expr;
 extern int use_cuda;
+EXTERN_LIB int amp_reg;
 
 struct OpInspector {
     // binary mask for
@@ -362,11 +365,30 @@ void ConvTuner::forwardTune(FusedOp* fop) {
             int rid;
             string relay_conv_name;
 
+            // Build relay conv ops under the same AMP preference bits as current fused op,
+            // so dtype inference is consistent with original op graph in AMP mode.
+            // amp_reg is a process-wide global and tuners run inside
+            // parallel_compiler worker threads, so the mutate->construct->restore
+            // window must be serialized.
+            static std::mutex amp_relay_mutex;
+            std::lock_guard<std::mutex> amp_relay_lock(amp_relay_mutex);
+            int amp_reg_bk = amp_reg;
+            amp_reg |= ((op->flags.flags >> NodeFlags::_prefer_32) & 63);
+            // Prefer fp32 relay dtype when original fused conv would become fp16.
+            // This avoids unsupported cudnn_conv combinations like:
+            //   Tx=float32, Tw=float32, Ty=float16
+            // which otherwise fail and fall back to huge reindex conv kernels.
+            if (amp_reg & amp_prefer16) {
+                amp_reg = (amp_reg | amp_prefer32) & (~amp_prefer16);
+            }
+
             if (y_id == 0) {
                 relay_conv_name = fop->flags.get(NodeFlags::_cpu) ?
                     "mkl_conv" : "cudnn_conv";
-                if (!has_op(relay_conv_name))
+                if (!has_op(relay_conv_name)) {
+                    amp_reg = amp_reg_bk;
                     continue;
+                }
                 auto make_conv = get_op_info(relay_conv_name)
                         .get_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, string, string, string>();
                 LOGvvvv << x << w << stride_h << stride_w << padding_h << padding_w << dilation_h << dilation_w << groups << xformat << wformat << yformat;
@@ -375,8 +397,10 @@ void ConvTuner::forwardTune(FusedOp* fop) {
             if (x_id == 0) {
                 relay_conv_name = fop->flags.get(NodeFlags::_cpu) ?
                         "mkl_conv_backward_x" : "cudnn_conv_backward_x";
-                if (!has_op(relay_conv_name))
+                if (!has_op(relay_conv_name)) {
+                    amp_reg = amp_reg_bk;
                     continue;
+                }
                 auto height = x->shape[xformat.find("c")];
                 auto width = x->shape[xformat.find("d")];
                 auto make_conv_x = get_op_info(relay_conv_name)
@@ -384,10 +408,25 @@ void ConvTuner::forwardTune(FusedOp* fop) {
                 LOGvvvv << w << y << height << width << stride_h << stride_w << padding_h << padding_w << dilation_h << dilation_w << groups << xformat << wformat << yformat;
                 rvar = make_conv_x(w, y, height, width, stride_h, stride_w, padding_h, padding_w, dilation_h, dilation_w, groups, xformat, wformat, yformat);
             } else {
+                // NOTE:
+                // cudnn_conv_backward_w relay was reported unstable on some CUDA +
+                // cudnn stacks under long DDP/AMP runs (illegal address during the
+                // backward filter kernel); the fp16 conservative-algorithm probing
+                // in cudnn_conv_backward_w_op.cc addresses that. If crashes still
+                // occur, this relay can be disabled with JT_DISABLE_CUDNN_BWDW_RELAY=1.
+                auto* env_disable_cudnn_bwdw = std::getenv("JT_DISABLE_CUDNN_BWDW_RELAY");
+                bool disable_cudnn_bwdw_relay =
+                    env_disable_cudnn_bwdw && env_disable_cudnn_bwdw[0] == '1' && env_disable_cudnn_bwdw[1] == '\0';
+                if (!fop->flags.get(NodeFlags::_cpu) && disable_cudnn_bwdw_relay) {
+                    amp_reg = amp_reg_bk;
+                    continue;
+                }
                 relay_conv_name = fop->flags.get(NodeFlags::_cpu) ?
                         "mkl_conv_backward_w" : "cudnn_conv_backward_w";
-                if (!has_op(relay_conv_name))
+                if (!has_op(relay_conv_name)) {
+                    amp_reg = amp_reg_bk;
                     continue;
+                }
                 auto kh = w->shape[wformat.find("h")];
                 auto kw = w->shape[wformat.find("w")];
                 LOGvvvv << x << y << kh << stride_h << stride_w << padding_h << padding_w << dilation_h << dilation_w << groups << xformat << wformat << yformat;
@@ -395,6 +434,11 @@ void ConvTuner::forwardTune(FusedOp* fop) {
                         .get_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, int, int, string, string, string>();
                 rvar = make_conv_w(x, y, kh, kw, stride_h, stride_w, padding_h, padding_w, dilation_h, dilation_w, groups, xformat, wformat, yformat);
             }
+            amp_reg = amp_reg_bk;
+
+            // When the relay dtype (forced to fp32 above under prefer16) does not
+            // match the fused op's target var, add_relay_group rejects the pair via
+            // its metadata check (see var_relay.cc) and the fused fallback is used.
 
             LOGvvvv << relay_conv_name << "output:" << rvar;
             rid = fop->context->vrm.add_relay_group({{rvar, op->output(0)}});
@@ -411,6 +455,20 @@ void ConvTuner::forwardTune(FusedOp* fop) {
 }
 
 void ConvTuner::run(PassManager* pm, TunerManager* tm) {
+    // The conv tuner is the only route from reindex-style convs to cudnn on
+    // CUDA, so it stays enabled by default. For debugging unstable cudnn
+    // stacks it can be turned off with:
+    //   export JT_DISABLE_CONV_TUNER=1
+    if (use_cuda) {
+        auto* env_disable_conv_tuner = std::getenv("JT_DISABLE_CONV_TUNER");
+        bool disable_conv_tuner =
+            env_disable_conv_tuner &&
+            env_disable_conv_tuner[0] == '1' &&
+            env_disable_conv_tuner[1] == '\0';
+        if (disable_conv_tuner)
+            return;
+    }
+
     FusedOp* fop=tm->oc->op;
 
     forwardTune(fop);

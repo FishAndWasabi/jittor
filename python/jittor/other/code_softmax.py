@@ -101,6 +101,12 @@ CHECK(0 == cudaGetLastError());
 
         def grad(self, grad_x):
             x = self.save_vars
+            # AMP mixed precision can propagate grad_x with a different dtype than x.
+            # The generated kernel vloads in0/in1 with one shared element type, so
+            # mismatched dtypes fail template deduction at JIT-compile time.
+            # Cast grad_x to x.dtype to keep the generated kernel type-consistent.
+            if grad_x.dtype != x.dtype:
+                grad_x = grad_x.cast(x.dtype)
             return jt.code(x.shape, x.dtype, [x, grad_x], cuda_header=f'''
 #include <{jt.compile_extern.cub_home}cub/cub.cuh>
 #include <type/fp16_compute.h>
