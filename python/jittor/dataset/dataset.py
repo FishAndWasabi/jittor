@@ -214,10 +214,37 @@ class Dataset(object):
     
     def _worker_main(self, worker_id, buffer, status):
         import jittor_utils
+        # Data-loader worker is a plain data process, never a distributed compute rank.
+        # Disable MPI/CUDA state inherited from mpirun parent to avoid MPI+subprocess hangs.
+        for k in (
+            "OMPI_COMM_WORLD_RANK",
+            "OMPI_COMM_WORLD_LOCAL_RANK",
+            "OMPI_COMM_WORLD_SIZE",
+            "PMI_RANK",
+            "PMI_LOCAL_RANK",
+            "PMI_SIZE",
+            "RANK",
+            "LOCAL_RANK",
+            "WORLD_SIZE",
+        ):
+            os.environ.pop(k, None)
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+        # NOTE: do NOT assign jt.flags.use_cuda here — the flag setter calls
+        # sync_all() when the value changes, which would replay the parent's
+        # pending lazy graph inside this forked child. jt_init_subprocess()
+        # below clears use_cuda at the C++ level without syncing.
         jt.flags.use_cuda_host_allocator = 0
 
         jittor_utils.cc.init_subprocess()
         jt.jt_init_subprocess()
+        if jt.in_mpi:
+            try:
+                jt.compile_extern.in_mpi = False
+                jt.in_mpi = False
+                if hasattr(jt, "mpi") and hasattr(jt.mpi, "set_state"):
+                    jt.mpi.set_state(False)
+            except Exception:
+                pass
         seed = jt.get_seed()
         wseed = (seed ^ (worker_id*1167)) ^ 1234
         jt.set_global_seed(wseed)
