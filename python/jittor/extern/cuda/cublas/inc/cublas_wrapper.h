@@ -21,6 +21,11 @@ namespace jittor {
 
 EXTERN_LIB cublasHandle_t cublas_handle;
 
+// Route cublas onto cudaStreamPerThread so its matmuls (attention heads, etc.)
+// are captured by CUDA Graph alongside the per-thread cudnn/kernel work.
+// @pyjt(set_stream_per_thread)
+void cublas_set_stream_per_thread();
+
 static inline cudaDataType get_dtype(NanoString dtype) {
     if (dtype == ns_float32) return CUDA_R_32F;
     if (dtype == ns_float64) return CUDA_R_64F;

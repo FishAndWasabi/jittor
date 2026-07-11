@@ -1209,6 +1209,18 @@ LOG.v(f"Get cache_compile: {jit_utils.cc}")
 # check cuda
 is_cuda = has_cuda = 0
 check_cuda()
+# Opt-in (experimental, for CUDA Graph capture): build kernels onto
+# cudaStreamPerThread -- the only capturable default stream (the legacy NULL stream
+# cannot be captured). cudnn/cublas/cuTT are routed onto the same per-thread stream
+# (see their wrappers). OFF by default: it changes stream semantics globally (e.g.
+# nccl/DDP is not yet routed onto it), so enable only when you intend to use CUDA
+# Graph. Enable with JT_ENABLE_PER_THREAD_STREAM=1.
+# Set it in the ENV (not the local nvcc_flags var) so it is part of jittor's op
+# cache key -- otherwise stale non-per-thread .so files are reused, giving a mixed
+# build (some ops on the legacy stream) that breaks capture.
+if has_cuda and os.environ.get("JT_ENABLE_PER_THREAD_STREAM", "0") == "1" \
+   and "default-stream" not in os.environ.get("nvcc_flags", ""):
+    os.environ["nvcc_flags"] = os.environ.get("nvcc_flags", "") + " --default-stream=per-thread "
 nvcc_flags = os.environ.get("nvcc_flags", "")
 if has_cuda:
     nvcc_flags += cc_flags

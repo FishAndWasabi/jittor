@@ -14,11 +14,19 @@ namespace jittor {
 
 cublasHandle_t cublas_handle;
 
+void cublas_set_stream_per_thread() {
+    checkCudaErrors(cublasSetStream(cublas_handle, cudaStreamPerThread));
+}
+
 struct cublas_initer {
 
 inline cublas_initer() {
     if (!get_device_count()) return;
     checkCudaErrors(cublasCreate(&cublas_handle));
+#ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
+    // per-thread build: matmuls share the per-thread stream (see cudnn_wrapper.cc).
+    checkCudaErrors(cublasSetStream(cublas_handle, cudaStreamPerThread));
+#endif
     LOGv << "cublasCreate finished" << (void*)cublas_handle;
 }
 

@@ -113,7 +113,14 @@ void CuttTransposeOp::jit_run() {
     } else {
         cuttHandle plan;
         checkCudaErrors(cudaDeviceSynchronize());
+#ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
+        // per-thread build (needed for CUDA Graph capture): bake the plan onto the
+        // same per-thread stream jittor's kernels launch on, so the transpose is
+        // captured with them (the legacy NULL stream cannot be captured).
+        auto ret = cuttPlan(&plan, dim, x_shape.data(), reverse.data(), x->dtype().dsize(), cudaStreamPerThread);
+#else
         auto ret = cuttPlan(&plan, dim, x_shape.data(), reverse.data(), x->dtype().dsize(), 0);
+#endif
         CHECK(0==ret) << ret << jk.to_string() << x << y;
         cutt_plan_cache[jk.to_string()] = plan;
         cuttExecute(plan, xp, yp);
