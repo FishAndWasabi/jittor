@@ -210,7 +210,10 @@ void CudnnConvBackwardXOp::jit_run() {
     jk.clear();
     jk << dimX[0] << "," << dimX[1] << "," << dimX[2] << "," << dimX[3] << ",";
     jk << dimW[0] << "," << dimW[1] << "," << dimW[2] << "," << dimW[3] << ",";
-    jk << paddingh << paddingw << "," <<strideh <<stridew << "," << dilationh << dilationw << "," << groups << ".";
+    jk << paddingh << paddingw << "," <<strideh <<stridew << "," << dilationh << dilationw << "," << groups << ",";
+    // dtype in key: fp16/fp32 backward-data of the same geometry must not share a
+    // cached algorithm (bwdx_algo_cache is one process-wide map).
+    jk << (int)getDataType<Tx>() << "," << (int)getDataType<Ty>() << "," << (int)getDataType<Tw>() << ".";
     auto iter = bwdx_algo_cache.find(jk.to_string());
     
     if (iter!=bwdx_algo_cache.end()) algo = iter->second;
@@ -251,11 +254,19 @@ void CudnnConvBackwardXOp::jit_run() {
                 perf_results));
         }
         int best_algo_idx=-1;
-        for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS){
-                best_algo_idx=i;
-                break;
-            }
+        for (int i = 0; i < perf_count; i++) {
+            if (perf_results[i].status != CUDNN_STATUS_SUCCESS) continue;
+            // verify the standalone workspace query (see cudnn_conv_op.cc): some
+            // algos report SUCCESS but fail the query for fp16 at certain shapes.
+            size_t sz;
+            cudnnStatus_t ws_ret = cudnnGetConvolutionBackwardDataWorkspaceSize(
+                handle_, cudnnFdesc, cudnnOdesc, cudnnConvDesc,
+                cudnnIdesc, perf_results[i].algo, &sz);
+            if (ws_ret != CUDNN_STATUS_SUCCESS) continue;
+            if (sz > mem_info.total_cuda_ram * max_workspace_ratio) continue;
+            best_algo_idx=i;
+            break;
+        }
         ASSERT(best_algo_idx!=-1);
         algo=perf_results[best_algo_idx].algo;
         if (benchmark) {

@@ -219,7 +219,11 @@ void CudnnConvOp::jit_run() {
     jk.clear();
     jk << dimX[0] << "," << dimX[1] << "," << dimX[2] << "," << dimX[3] << ",";
     jk << dimW[0] << "," << dimW[1] << "," << dimW[2] << "," << dimW[3] << ",";
-    jk << paddingh << paddingw << "," <<strideh <<stridew << "," << dilationh << dilationw << "," << groups << ".";
+    jk << paddingh << paddingw << "," <<strideh <<stridew << "," << dilationh << dilationw << "," << groups << ",";
+    // dtype is part of the key: fp16 and fp32 convs with the same geometry must
+    // not share a cached algorithm (fwd_algo_cache is one process-wide map, and
+    // an algo picked for fp32 may be unsupported for fp16 -> NOT_SUPPORTED).
+    jk << (int)getDataType<Tx>() << "," << (int)getDataType<Ty>() << "," << (int)getDataType<Tw>() << ".";
     auto iter = fwd_algo_cache.find(jk.to_string());
     
     if (iter!=fwd_algo_cache.end()) algo = iter->second;
@@ -262,11 +266,21 @@ void CudnnConvOp::jit_run() {
                 perf_results));
         }
         int best_algo_idx=-1;
-        for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS){
-                best_algo_idx=i;
-                break;
-            }
+        for (int i = 0; i < perf_count; i++) {
+            if (perf_results[i].status != CUDNN_STATUS_SUCCESS) continue;
+            // cuDNN heuristics can report SUCCESS for an algo whose standalone
+            // workspace query then returns NOT_SUPPORTED (seen for fp16 at some
+            // shapes, e.g. batch 1). Verify the workspace query here so the algo
+            // committed below is guaranteed usable and fits the memory budget.
+            size_t sz;
+            cudnnStatus_t ws_ret = cudnnGetConvolutionForwardWorkspaceSize(
+                handle_, cudnnIdesc, cudnnFdesc, cudnnConvDesc,
+                cudnnOdesc, perf_results[i].algo, &sz);
+            if (ws_ret != CUDNN_STATUS_SUCCESS) continue;
+            if (sz > mem_info.total_cuda_ram * max_workspace_ratio) continue;
+            best_algo_idx=i;
+            break;
+        }
         ASSERT(best_algo_idx!=-1);
         algo=perf_results[best_algo_idx].algo;
         if (benchmark) {
