@@ -214,45 +214,6 @@ void CandidateOp::jit_run() {
     auto* __restrict__ yp = y->ptr<Ty>();
     int64 n=0;
 
-    const index_t nn = xshape0;
-    const int64 nwords = (nn + 63) / 64;
-    // Two-phase bitmask path: the pairwise fail condition is precomputed in
-    // parallel (OpenMP), then resolved by a word-level serial scan against
-    // the selected-set bitmask. Same result as the serial loop below, since
-    // suppression only ever comes from earlier (selected) boxes. Falls back
-    // to the serial loop for small inputs or when the mask would be too big.
-    if (nn > 512 && (double)nn * nwords * 8 <= 4e9) {
-        typedef unsigned long long u64;
-        u64* mask = new u64[(size_t)nn * nwords];
-        // row = box i; bit j (j < i) = earlier box that would suppress i
-        #pragma omp parallel for schedule(dynamic, 16)
-        for (index_t i = 0; i < nn; i++) {
-            u64* row = mask + (size_t)i * nwords;
-            for (int64 w = 0; w <= (i >> 6); w++) row[w] = 0;
-            for (index_t j = 0; j < i; j++) {
-                if (@FUNC) row[j >> 6] |= 1ULL << (j & 63);
-            }
-        }
-        u64* sel = new u64[nwords];
-        for (int64 w = 0; w < nwords; w++) sel[w] = 0;
-        for (index_t i = 0; i < nn; i++) {
-            const u64* row = mask + (size_t)i * nwords;
-            const int64 wmax = (i >> 6) + 1;
-            bool pass = true;
-            for (int64 w = 0; w < wmax; w++)
-                if (row[w] & sel[w]) { pass = false; break; }
-            if (pass) {
-                yp[n] = i;
-                n++;
-                sel[i >> 6] |= 1ULL << (i & 63);
-            }
-        }
-        delete[] mask;
-        delete[] sel;
-        y->set_shape({n});
-        return;
-    }
-
     // generate d-for loop
     for (index_t i=0; i < xshape0; i++) {
         bool pass = true;
